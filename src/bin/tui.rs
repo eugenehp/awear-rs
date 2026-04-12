@@ -14,7 +14,7 @@ use ratatui::symbols::Marker;
 use ratatui::widgets::*;
 use tokio::sync::mpsc;
 
-use awear::awear_client::{AwearClient, AwearHandle};
+use awear::awear_client::AwearClient;
 use awear::protocol::EEG_FREQUENCY;
 use awear::types::*;
 
@@ -50,7 +50,6 @@ struct App {
     show_picker: bool,
     picker_entries: Vec<String>,
     picker_selected: usize,
-    picker_scanning: bool,
     last_error: Option<String>,
     smooth: bool,
     spin_tick: usize,
@@ -70,7 +69,6 @@ impl App {
             show_picker: false,
             picker_entries: Vec::new(),
             picker_selected: 0,
-            picker_scanning: false,
             last_error: None,
             smooth: false,
             spin_tick: 0,
@@ -130,31 +128,33 @@ async fn main() -> Result<()> {
 
     let app = Arc::new(Mutex::new(App::new()));
 
-    // Terminal setup
+    // Terminal setup — use a panic hook to restore terminal on crash
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     stdout.execute(EnterAlternateScreen)?;
+
+    let original_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic_info| {
+        let _ = disable_raw_mode();
+        let _ = io::stdout().execute(LeaveAlternateScreen);
+        original_hook(panic_info);
+    }));
+
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    // Channel for handle commands
+    // Channel for device commands (STOP, START, __DISCONNECT__)
     let (cmd_tx, cmd_rx) = mpsc::channel::<String>(32);
 
     // Spawn device tasks
     let app2 = app.clone();
-    let cmd_tx2 = cmd_tx.clone();
     if simulate {
         app.lock().unwrap().mode = AppMode::Simulated;
         tokio::spawn(spawn_simulator(app2));
+        drop(cmd_rx);
     } else {
-        tokio::spawn(scan_and_connect(app2, cmd_tx2));
+        tokio::spawn(scan_and_connect(app2, cmd_rx));
     }
-
-    // Spawn command executor
-    let handle_holder: Arc<Mutex<Option<AwearHandle>>> = Arc::new(Mutex::new(None));
-    let _hh = handle_holder.clone();
-    drop(cmd_rx);
-    drop(handle_holder);
 
     // Render loop (~30 FPS)
     let tick_rate = Duration::from_millis(33);
@@ -226,7 +226,8 @@ async fn main() -> Result<()> {
         }
     }
 
-    // Cleanup
+    // Cleanup — disconnect device if connected
+    let _ = cmd_tx.try_send("__DISCONNECT__".to_string());
     disable_raw_mode()?;
     io::stdout().execute(LeaveAlternateScreen)?;
     Ok(())
@@ -234,89 +235,99 @@ async fn main() -> Result<()> {
 
 // ── BLE tasks ────────────────────────────────────────────────────────────────
 
-async fn scan_and_connect(app: Arc<Mutex<App>>, _cmd_tx: mpsc::Sender<String>) {
+async fn scan_and_connect(app: Arc<Mutex<App>>, mut cmd_rx: mpsc::Receiver<String>) {
     let config = AwearClientConfig::default();
     let client = AwearClient::new(config);
 
-    match client.scan_all().await {
-        Ok(devices) => {
-            if devices.is_empty() {
-                let mut a = app.lock().unwrap();
-                a.mode = AppMode::NoDevices;
-                return;
-            }
-
-            {
-                let mut a = app.lock().unwrap();
-                a.picker_entries = devices.iter().map(|d| format!("{} ({})", d.name, d.rssi)).collect();
-            }
-
-            // Connect to first device
-            let device_name = devices[0].name.clone();
-            let device_id = devices[0].id.clone();
-
-            {
-                let mut a = app.lock().unwrap();
-                a.mode = AppMode::Connecting(device_name.clone());
-            }
-
-            // We need to reconnect since scan_all consumed the client
-            let client2 = AwearClient::new(AwearClientConfig::default());
-            match client2.connect().await {
-                Ok((mut rx, handle)) => {
-                    {
-                        let mut a = app.lock().unwrap();
-                        a.mode = AppMode::Connected {
-                            name: device_name,
-                            id: device_id,
-                        };
-                    }
-
-                    // Wait for Ready, then start
-                    let app2 = app.clone();
-                    tokio::spawn(async move {
-                        // Wait a moment for authentication
-                        tokio::time::sleep(Duration::from_secs(2)).await;
-                        if let Err(e) = handle.start().await {
-                            let mut a = app2.lock().unwrap();
-                            a.last_error = Some(format!("Start failed: {}", e));
-                        }
-
-                        // Event loop
-                        while let Some(event) = rx.recv().await {
-                            let mut a = app2.lock().unwrap();
-                            match event {
-                                AwearEvent::Eeg(reading) => {
-                                    if !a.paused {
-                                        a.push_samples(&reading.samples);
-                                    }
-                                }
-                                AwearEvent::Battery(level) => {
-                                    a.battery = Some(level);
-                                }
-                                AwearEvent::Signal(rssi) => {
-                                    a.signal = Some(rssi);
-                                }
-                                AwearEvent::Disconnected => {
-                                    a.mode = AppMode::Disconnected;
-                                    break;
-                                }
-                                _ => {}
-                            }
-                        }
-                    });
-                }
-                Err(e) => {
-                    let mut a = app.lock().unwrap();
-                    a.mode = AppMode::Disconnected;
-                    a.last_error = Some(format!("Connection failed: {}", e));
-                }
-            }
-        }
+    let devices = match client.scan_all().await {
+        Ok(d) => d,
         Err(e) => {
             let mut a = app.lock().unwrap();
             a.mode = AppMode::NoDevices;
             a.last_error = Some(format!("Scan failed: {}", e));
+            return;
+        }
+    };
+
+    if devices.is_empty() {
+        app.lock().unwrap().mode = AppMode::NoDevices;
+        return;
+    }
+
+    {
+        let mut a = app.lock().unwrap();
+        a.picker_entries = devices
+            .iter()
+            .map(|d| format!("{} ({})", d.name, d.rssi))
+            .collect();
+    }
+
+    let mut devices = devices;
+    let device = devices.swap_remove(0);
+    let device_name = device.name.clone();
+    let device_id = device.id.clone();
+    app.lock().unwrap().mode = AppMode::Connecting(device_name.clone());
+
+    let client2 = AwearClient::new(AwearClientConfig::default());
+    let (mut event_rx, handle) = match client2.connect_to(device).await {
+        Ok(pair) => pair,
+        Err(e) => {
+            let mut a = app.lock().unwrap();
+            a.mode = AppMode::Disconnected;
+            a.last_error = Some(format!("Connection failed: {}", e));
+            return;
+        }
+    };
+
+    app.lock().unwrap().mode = AppMode::Connected {
+        name: device_name,
+        id: device_id,
+    };
+
+    // Wait for authentication, then start streaming
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    if let Err(e) = handle.start().await {
+        app.lock().unwrap().last_error = Some(format!("Start failed: {}", e));
+    }
+
+    // Main event + command loop
+    loop {
+        tokio::select! {
+            event = event_rx.recv() => {
+                match event {
+                    Some(AwearEvent::Eeg(reading)) => {
+                        let mut a = app.lock().unwrap();
+                        if !a.paused {
+                            a.push_samples(&reading.samples);
+                        }
+                    }
+                    Some(AwearEvent::Battery(level)) => {
+                        app.lock().unwrap().battery = Some(level);
+                    }
+                    Some(AwearEvent::Signal(rssi)) => {
+                        app.lock().unwrap().signal = Some(rssi);
+                    }
+                    Some(AwearEvent::Disconnected) | None => {
+                        app.lock().unwrap().mode = AppMode::Disconnected;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            cmd = cmd_rx.recv() => {
+                match cmd.as_deref() {
+                    Some("__DISCONNECT__") => {
+                        let _ = handle.stop().await;
+                        let _ = handle.disconnect().await;
+                        app.lock().unwrap().mode = AppMode::Disconnected;
+                        break;
+                    }
+                    Some(c) => {
+                        let _ = handle.send_command(c).await;
+                    }
+                    None => break,
+                }
+            }
         }
     }
 }
@@ -546,11 +557,7 @@ fn draw_picker(f: &mut Frame, app: &App) {
         })
         .collect();
 
-    let title = if app.picker_scanning {
-        " Devices (scanning...) "
-    } else {
-        " Devices "
-    };
+    let title = " Devices ";
 
     let list = List::new(items).block(
         Block::default()
