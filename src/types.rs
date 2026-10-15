@@ -63,6 +63,9 @@ pub enum AwearEvent {
     Misc(String),
     /// Device connected.
     Connected(String),
+    /// What the device reported in its ready packet: board type, firmware
+    /// and bootloader versions. Sent just before [`AwearEvent::Ready`].
+    DeviceInfo(crate::parse::ReadyInfo),
     /// Device ready (authenticated).
     Ready,
     /// Device disconnected.
@@ -74,9 +77,18 @@ pub enum AwearEvent {
 /// A block of EEG samples.
 #[derive(Debug, Clone)]
 pub struct EegReading {
-    /// Block sequence counter.
+    /// Packet counter from the LUCA header; consecutive blocks increase by one.
     pub sequence: u32,
-    /// 16-bit signed samples (single channel, typically 256 per block).
+    /// Device clock at the start of the block, in Unix seconds (0 if unknown).
+    /// Meaningful once the clock has been set with
+    /// [`AwearHandle::set_time`](crate::awear_client::AwearHandle::set_time).
+    pub timestamp: u32,
+    /// Replayed from the EEPROM (an `SSE` transfer) rather than live;
+    /// [`timestamp`](Self::timestamp) is then when it was recorded.
+    pub from_eeprom: bool,
+    /// One second of EEG: 256 consecutive samples of a single 256 Hz stream
+    /// (the device sends exactly one such block per second), already
+    /// shifted by [`EEG_DC_OFFSET`](crate::protocol::EEG_DC_OFFSET).
     pub samples: Vec<i16>,
 }
 
@@ -87,8 +99,7 @@ pub struct DiscoveredDevice {
     pub name: String,
     pub id: String,
     pub rssi: i16,
-    pub(crate) peripheral: btleplug::platform::Peripheral,
-    pub(crate) adapter: btleplug::platform::Adapter,
+    pub(crate) device: webbluetooth::BluetoothDevice,
 }
 
 /// Device metadata.
