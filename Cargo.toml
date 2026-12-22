@@ -5,11 +5,10 @@ edition       = "2021"
 # webbluetooth requires it, so this crate does too.
 rust-version  = "1.94"
 description   = "Rust client for AWEAR EEG devices over BLE using the Web Bluetooth API"
-keywords      = ["exg", "eeg", "ble", "awear"]
+keywords      = ["exg", "eeg", "ble", "awear", "neuroscience"]
 categories    = ["science", "hardware-support", "wasm"]
 authors       = ["Eugene Hauptmann"]
 license       = "GPL-3.0-only"
-homepage      = "https://github.com/eugenehp/awear-rs"
 repository    = "https://github.com/eugenehp/awear-rs"
 documentation = "https://docs.rs/awear"
 readme        = "README.md"
