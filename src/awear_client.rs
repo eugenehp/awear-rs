@@ -1,20 +1,13 @@
 //! BLE scanning, connection, authentication, and data streaming for AWEAR devices.
 
-use std::collections::BTreeMap;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use log::{debug, error, info, warn};
 use tokio::sync::mpsc;
 use uuid::Uuid;
-use webbluetooth::chooser::Candidate;
-use webbluetooth::stream::StreamExt;
-use webbluetooth::uuid::BluetoothUuid;
-use webbluetooth::{
-    Bluetooth, BluetoothDevice, DeviceFilter, Grant, LeScanOptions, RemoteGattCharacteristic,
-    RemoteGattServer, RequestDeviceOptions,
-};
 
+use crate::ble::{self, Char, Filter, Link, Notifications};
 use crate::parse;
 use crate::platform;
 use crate::protocol::*;
@@ -22,25 +15,20 @@ use crate::types::*;
 
 // ── GATT helpers ──────────────────────────────────────────────────────────────
 
-// The adapter session is `Bluetooth::shared()`: one per process, cloned by
-// every caller. It has to be shared, because an `AwearDevice` is only usable
-// through the session that found it and the TUI scans with one `AwearClient`
-// and connects with another.
+// Everything Bluetooth goes through `crate::ble`, which is the one module that
+// names a `webbluetooth` version.
 
-/// What adopting a scanned device grants: the AWEAR service, and nothing else.
+/// What a device is granted: the AWEAR service, and nothing else.
 ///
-/// A Web Bluetooth grant covers exactly the services it lists, and
-/// `get_primary_service` refuses everything else.
-fn awear_grant() -> Result<Grant> {
-    Ok(Grant::new().service(AWEAR_SERVICE_UUID)?)
-}
+/// A Web Bluetooth grant covers exactly the services it lists, and the GATT
+/// lookups refuse everything else.
+const AWEAR_SERVICES: [Uuid; 1] = [AWEAR_SERVICE_UUID];
 
 /// Pick one characteristic out of a service's discovered set.
-fn find_char(chars: &[RemoteGattCharacteristic], uuid: Uuid) -> Result<RemoteGattCharacteristic> {
-    let want = BluetoothUuid::from(uuid);
+fn find_char(chars: &[Char], uuid: Uuid) -> Result<Char> {
     chars
         .iter()
-        .find(|c| *c.uuid() == want)
+        .find(|c| c.uuid() == uuid)
         .cloned()
         .ok_or_else(|| anyhow!("Characteristic {uuid} not found"))
 }
@@ -53,9 +41,22 @@ pub(crate) trait TxSink {
     async fn write(&self, data: &[u8]) -> Result<()>;
 }
 
-impl TxSink for RemoteGattCharacteristic {
+impl TxSink for Char {
     async fn write(&self, data: &[u8]) -> Result<()> {
-        Ok(self.write_value_without_response(data).await?)
+        self.write_without_response(data).await
+    }
+}
+
+/// Where the dispatcher reads notifications from.
+///
+/// The RX characteristic's subscription; a script in the tests.
+pub(crate) trait RxSource {
+    async fn next(&mut self) -> Option<Vec<u8>>;
+}
+
+impl RxSource for Notifications {
+    async fn next(&mut self) -> Option<Vec<u8>> {
+        Notifications::next(self).await.map(|(_, value)| value)
     }
 }
 
@@ -65,20 +66,20 @@ pub struct AwearDevice {
     pub name: String,
     pub id: String,
     pub rssi: i16,
-    pub(crate) device: BluetoothDevice,
+    pub(crate) device: ble::Device,
 }
 
 /// Handle to a connected AWEAR device for sending commands.
 pub struct AwearHandle {
-    gatt: RemoteGattServer,
-    tx_char: RemoteGattCharacteristic,
+    gatt: Link,
+    tx_char: Char,
 }
 
 impl AwearHandle {
     /// Send a raw command string to the device.
     pub async fn send_command(&self, cmd: &str) -> Result<()> {
         let data = cmd.as_bytes();
-        self.tx_char.write_value_without_response(data).await?;
+        self.tx_char.write_without_response(data).await?;
         debug!("Sent command: {} ({} bytes)", cmd, data.len());
         Ok(())
     }
@@ -169,14 +170,9 @@ impl AwearClient {
     /// Every device returned has already been granted access to the AWEAR
     /// service, so [`AwearClient::connect_to`] does not have to scan again.
     pub async fn scan_all(&self) -> Result<Vec<AwearDevice>> {
-        let bluetooth = Bluetooth::shared();
-
         // Waits for the adapter's first state report — what the old macOS
         // "wait for poweredOn" polling loop was doing by hand.
-        bluetooth
-            .availability()
-            .await
-            .context("Bluetooth is not usable")?;
+        ble::ready().await?;
 
         info!(
             "Starting AWEAR device scan ({}s timeout)",
@@ -187,44 +183,29 @@ impl AwearClient {
         // substring and a scan filter can only express a case-sensitive
         // prefix. The name often arrives in a scan response after the first
         // advertisement, so sightings are merged per id and matched at the end.
-        let mut scan = bluetooth
-            .request_le_scan(LeScanOptions::accept_all_advertisements())
-            .await?;
-        let mut seen: BTreeMap<String, Candidate> = BTreeMap::new();
         let window = Duration::from_secs(self.config.scan_timeout_secs);
-        let _ = platform::timeout(window, async {
-            while let Some(candidate) = scan.next().await {
-                match seen.get_mut(&candidate.id) {
-                    Some(known) => known.merge(candidate),
-                    None => {
-                        seen.insert(candidate.id.clone(), candidate);
-                    }
-                }
-            }
-        })
-        .await;
-        scan.stop(); // stop the radio before connecting to anything
+        let seen = ble::sightings(&[], window).await?;
 
         let prefix = self.config.name_prefix.to_uppercase();
-        let grant = awear_grant()?;
         let mut devices = Vec::new();
 
-        for (id, candidate) in seen {
-            let Some(name) = candidate.name.clone() else {
+        for sighting in seen {
+            let Some(name) = sighting.name else {
                 continue;
             };
             if !name.to_uppercase().contains(&prefix) {
                 continue;
             }
-            let rssi = candidate
-                .rssi()
+            let rssi = sighting
+                .rssi
                 .map_or(-127, |r| r.clamp(i16::MIN as i32, i16::MAX as i32) as i16);
             if rssi < self.config.min_rssi {
                 continue;
             }
+            let id = sighting.id;
             // A scan grants nothing, so each sighting is adopted into a device
             // with the grant it will need once connected.
-            match bluetooth.adopt_candidate(&candidate, grant.clone()).await {
+            match ble::adopt(&id, &AWEAR_SERVICES).await {
                 Ok(device) => {
                     info!("Found AWEAR device: {} (RSSI={})", name, rssi);
                     devices.push(AwearDevice {
@@ -265,22 +246,16 @@ impl AwearClient {
     /// covers exactly the services listed and `get_primary_service` refuses
     /// everything else. Matching is by name prefix, which is case-sensitive.
     pub async fn request(&self) -> Result<AwearDevice> {
-        let bluetooth = Bluetooth::shared();
-        bluetooth
-            .availability()
-            .await
-            .context("Bluetooth is not usable")?;
-        let options = RequestDeviceOptions::new()
-            .filter(DeviceFilter::new().name_prefix(self.config.name_prefix.clone()))
-            .optional_service(AWEAR_SERVICE_UUID)?;
-        let chooser = webbluetooth::chooser::FirstMatch::with_timeout(Duration::from_secs(
-            self.config.scan_timeout_secs,
-        ));
-        let device = bluetooth
-            .request_device_with(options, &chooser)
+        ble::ready().await?;
+        let filter = Filter {
+            service: None,
+            name_prefix: Some(self.config.name_prefix.clone()),
+        };
+        let timeout = Duration::from_secs(self.config.scan_timeout_secs);
+        let device = ble::request_first(&[filter], &AWEAR_SERVICES, timeout)
             .await
             .map_err(|e| anyhow!("No AWEAR device chosen: {e}"))?;
-        let id = device.id().to_owned();
+        let id = device.id();
         let name = device.name().unwrap_or_else(|| id.clone());
         info!("Requested AWEAR device: {name}");
         // A request reports no signal strength.
@@ -308,7 +283,7 @@ impl AwearClient {
         device: AwearDevice,
     ) -> Result<(mpsc::Receiver<AwearEvent>, AwearHandle)> {
         let device_name = device.name.clone();
-        let gatt = device.device.gatt();
+        let gatt = device.device.link();
 
         info!("Connecting to AWEAR device: {}", device_name);
 
@@ -316,7 +291,7 @@ impl AwearClient {
         // to come into range for as long as that takes — so one is imposed.
         platform::timeout(
             Duration::from_secs(self.config.connect_timeout_secs),
-            gatt.connect(),
+            device.device.connect(),
         )
         .await
         .map_err(|_| anyhow!("Connection timeout"))?
@@ -326,12 +301,12 @@ impl AwearClient {
 
         let service = platform::timeout(
             Duration::from_secs(15),
-            gatt.get_primary_service(AWEAR_SERVICE_UUID),
+            gatt.primary_service(AWEAR_SERVICE_UUID),
         )
         .await
         .map_err(|_| anyhow!("Service discovery timeout"))?
         .context("Service discovery failed")?;
-        let chars = service.get_characteristics(None).await?;
+        let chars = service.characteristics().await?;
 
         // Find TX and RX characteristics
         let tx_char =
@@ -346,7 +321,7 @@ impl AwearClient {
         );
 
         // Subscribe to RX notifications
-        let notifications = rx_char.start_notifications().await?.boxed();
+        let notifications = rx_char.notifications().await?;
 
         let (tx, rx) = mpsc::channel::<AwearEvent>(512);
 
@@ -355,7 +330,7 @@ impl AwearClient {
         // `Disconnected` when the stream ends; receivers stop at the first.
         let disconnect_tx = tx.clone();
         let device_id = device.id.clone();
-        let mut disconnects = device.device.watch_disconnect();
+        let mut disconnects = device.device.disconnects();
         platform::spawn(async move {
             if disconnects.next().await.is_some() {
                 info!("Device {device_id} disconnected");
@@ -397,7 +372,7 @@ pub(crate) async fn notification_dispatcher<N, T>(
     device_name: String,
 ) -> Result<()>
 where
-    N: webbluetooth::stream::Stream<Item = Vec<u8>> + Unpin,
+    N: RxSource,
     T: TxSink,
 {
     let mut assembler = parse::LucaAssembler::new();
@@ -590,18 +565,14 @@ async fn handle_text<T: TxSink>(
 mod tests {
     use super::*;
     use std::collections::VecDeque;
-    use std::pin::Pin;
     use std::sync::{Arc, Mutex};
-    use std::task::{Context as TaskContext, Poll};
-    use webbluetooth::stream::Stream;
 
     /// The radio: notifications delivered in order, then the link closes.
     struct MockLink(VecDeque<Vec<u8>>);
 
-    impl Stream for MockLink {
-        type Item = Vec<u8>;
-        fn poll_next(mut self: Pin<&mut Self>, _: &mut TaskContext<'_>) -> Poll<Option<Vec<u8>>> {
-            Poll::Ready(self.0.pop_front())
+    impl RxSource for MockLink {
+        async fn next(&mut self) -> Option<Vec<u8>> {
+            self.0.pop_front()
         }
     }
 

@@ -65,7 +65,7 @@ mod web {
         let _ = log::set_logger(&PAGE_LOG);
         log::set_max_level(log::LevelFilter::Info);
 
-        webbluetooth_wasm::exec::spawn(async {
+        awear::webbluetooth_wasm::exec::spawn(async {
             unsafe { awear_active(1) };
             if let Err(error) = stream().await {
                 status(&format!("{error:#}"));

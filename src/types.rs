@@ -99,7 +99,7 @@ pub struct DiscoveredDevice {
     pub name: String,
     pub id: String,
     pub rssi: i16,
-    pub(crate) device: webbluetooth::BluetoothDevice,
+    pub(crate) device: crate::ble::Device,
 }
 
 /// Device metadata.

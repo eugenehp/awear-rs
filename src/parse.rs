@@ -297,8 +297,10 @@ pub fn decode_eeg_hex(payload: &[u8]) -> Option<Vec<i16>> {
     let bytes = hex::decode(text.trim()).ok()?;
     Some(
         bytes
-            .chunks_exact(2)
-            .map(|b| i16::from_be_bytes([b[0], b[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&b| i16::from_be_bytes(b))
             .collect(),
     )
 }
@@ -307,8 +309,10 @@ pub fn decode_eeg_hex(payload: &[u8]) -> Option<Vec<i16>> {
 /// ignored.
 pub fn decode_eeg_int16(payload: &[u8]) -> Vec<i16> {
     payload
-        .chunks_exact(2)
-        .map(|b| i16::from_le_bytes([b[0], b[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&b| i16::from_le_bytes(b))
         .collect()
 }
 
@@ -351,8 +355,10 @@ pub fn decode_eeg_delta(payload: &[u8]) -> Option<Vec<i16>> {
 pub fn parse_luca_eeg_block(raw_buf: &[u8], sequence: u32) -> Option<EegReading> {
     let samples = decode_eeg_hex(raw_buf).unwrap_or_else(|| {
         raw_buf
-            .chunks_exact(2)
-            .map(|b| i16::from_be_bytes([b[0], b[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&b| i16::from_be_bytes(b))
             .collect()
     });
     if samples.is_empty() {

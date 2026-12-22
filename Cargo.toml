@@ -1,6 +1,6 @@
 [package]
 name          = "awear"
-version       = "0.3.0"
+version       = "0.3.1"
 edition       = "2021"
 # webbluetooth requires it, so this crate does too.
 rust-version  = "1.94"
@@ -44,8 +44,20 @@ crate-type = ["cdylib"]
 
 # ── Features ──────────────────────────────────────────────────────────────────
 
+# wb-006 (default) — the webbluetooth version the BLE layer is built against
+# (`webbluetooth` and `webbluetooth-wasm` 0.0.6). One `wb-*` feature per supported version; each selects
+# its own file under `src/ble/`. Exactly one is needed — with none, the build
+# stops and says so — and with more than one, the newest wins, since features
+# have to add up rather than conflict. To support a new version: add `wb-007`
+# and its renamed dependencies, and `src/ble/wb007.rs` behind it.
+#
+# Library consumers keep the BLE version when opting out of defaults:
+#
+#   awear = { version = "...", default-features = false, features = ["wb-006"] }
+
 [features]
-default = ["tui"]
+default = ["tui", "wb-006"]
+wb-006  = ["dep:webbluetooth", "dep:webbluetooth-wasm"]
 tui     = ["dep:ratatui", "dep:crossterm"]
 
 # ── Core library dependencies ─────────────────────────────────────────────────
@@ -57,7 +69,10 @@ tui     = ["dep:ratatui", "dep:crossterm"]
 # consuming graph: Cargo treats 0.0.x releases as mutually incompatible, and
 # `Bluetooth::shared()` memoises into a `OnceLock`, so two copies of the crate
 # means two BLE sessions.
-webbluetooth = { version = "0.0.4", features = ["uuid"] }
+# Optional only so that a `wb-*` feature can choose it; see [features]. A
+# later version is added alongside under its own name, e.g.
+#   webbluetooth_007 = { package = "webbluetooth", version = "0.0.7", features = ["uuid"], optional = true }
+webbluetooth = { version = "0.0.6", features = ["uuid"], optional = true }
 # Only `sync` (the event channel) is portable; runtime and timers are
 # native-only, below. See the top of `src/platform.rs`.
 tokio      = { version = "1", default-features = false, features = ["sync"] }
@@ -91,5 +106,5 @@ crossterm = { version = "0.29", optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # `exec::spawn` and the `SET_TIMEOUT` operation stand in for a tokio runtime;
-# see `src/platform.rs`. Held at the same 0.0.4 `webbluetooth` depends on.
-webbluetooth-wasm = "0.0.4"
+# see `src/platform.rs`. Held at the same 0.0.6 `webbluetooth` depends on.
+webbluetooth-wasm = { version = "0.0.6", optional = true }
